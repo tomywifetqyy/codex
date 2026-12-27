@@ -1,0 +1,149 @@
+name: Build and Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布标签（例如 1.1.0）"
+        required: true
+        type: string
+      title:
+        description: "发布标题（不填则使用 tag）"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  windows-amd64:
+    name: Windows amd64 构建并发布
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 解析发布参数
+        id: meta
+        shell: pwsh
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+          TITLE_INPUT: ${{ inputs.title }}
+        run: |
+          $tag = "$env:TAG_INPUT".Trim()
+          if (-not $tag -or $tag -notmatch '^[0-9A-Za-z._-]+$') {
+            throw "无效的 tag：$tag"
+          }
+          $title = "$env:TITLE_INPUT".Trim()
+          if (-not $title) { $title = $tag }
+          $notes = "更新报告/$tag.md"
+          if (-not (Test-Path -LiteralPath $notes)) {
+            throw "缺少更新报告文件：$notes"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "title=$title" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "commit=$(git rev-parse HEAD)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "tag=$tag title=$title"
+
+      - name: 删除已有同名 Release 和 Tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          git fetch --tags --force
+          gh release view $env:TAG --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "发现已有 Release，先删除：$env:TAG"
+            gh release delete $env:TAG --yes --cleanup-tag
+            if ($LASTEXITCODE -ne 0) { throw "删除已有 Release 失败" }
+          }
+          $remoteTag = git ls-remote --tags origin "refs/tags/$($env:TAG)"
+          if ($remoteTag) {
+            Write-Host "发现已有 Tag，先删除：$env:TAG"
+            git push origin ":refs/tags/$($env:TAG)"
+            if ($LASTEXITCODE -ne 0) { throw "删除已有 Tag 失败" }
+          }
+          git tag -d $env:TAG 2>$null | Out-Null
+
+      - name: 准备构建盘
+        shell: pwsh
+        run: |
+          $target = "$env:GITHUB_WORKSPACE\codex-rs\target"
+          try {
+            if (Test-Path "R:\") { throw "R: 已被占用" }
+            $vhd = Join-Path $env:RUNNER_TEMP "codex-build.vhdx"
+            if (Test-Path $vhd) { Remove-Item -Path $vhd -Force }
+            New-VHD -Path $vhd -SizeBytes 64GB -Dynamic -ErrorAction Stop | Out-Null
+            $mounted = Mount-VHD -Path $vhd -Passthru -ErrorAction Stop
+            $disk = $mounted | Get-Disk -ErrorAction Stop
+            Initialize-Disk -Number $disk.Number -PartitionStyle GPT -ErrorAction Stop | Out-Null
+            $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter R -ErrorAction Stop
+            $part | Format-Volume -FileSystem NTFS -NewFileSystemLabel "CodexBuild" -Confirm:$false -Force -ErrorAction Stop | Out-Null
+            $target = "R:\cargo-target"
+            Write-Host "使用构建盘 R:"
+          } catch {
+            Write-Warning "创建构建盘失败，改用工作区目录：$($_.Exception.Message)"
+          }
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+
+      - name: 恢复 Cargo 缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: codex-windows-amd64-${{ hashFiles('codex-rs/Cargo.lock', 'codex-rs/rust-toolchain.toml') }}
+          restore-keys: |
+            codex-windows-amd64-
+
+      - name: 编译 Windows amd64 单文件
+        working-directory: codex-rs
+        shell: pwsh
+        run: cargo build --release --locked -p codex-cli --bin codex
+
+      - name: 检查产物并整理发布文件
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $exe = Join-Path $env:CARGO_TARGET_DIR "release\codex.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "没有找到编译产物：$exe" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "codex.exe --version 执行失败" }
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $asset = Join-Path $dist "codex-me-$($env:TAG)-windows-amd64.exe"
+          Copy-Item -LiteralPath $exe -Destination $asset -Force
+          "ASSET=$asset" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: 发布到 Releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          TITLE: ${{ steps.meta.outputs.title }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          ASSET: ${{ env.ASSET }}
+        run: |
+          $notes = "更新报告/$($env:TAG).md"
+          gh release create $env:TAG $env:ASSET --target $env:COMMIT --title $env:TITLE --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw "发布到 Releases 失败" }

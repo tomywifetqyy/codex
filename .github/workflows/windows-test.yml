@@ -1,0 +1,71 @@
+name: Windows Test
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+
+jobs:
+  test:
+    name: Windows amd64 测试
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 准备构建盘
+        shell: pwsh
+        run: |
+          $target = "$env:GITHUB_WORKSPACE\codex-rs\target"
+          try {
+            if (Test-Path "R:\") { throw "R: 已被占用" }
+            $vhd = Join-Path $env:RUNNER_TEMP "codex-build.vhdx"
+            if (Test-Path $vhd) { Remove-Item -Path $vhd -Force }
+            New-VHD -Path $vhd -SizeBytes 64GB -Dynamic -ErrorAction Stop | Out-Null
+            $mounted = Mount-VHD -Path $vhd -Passthru -ErrorAction Stop
+            $disk = $mounted | Get-Disk -ErrorAction Stop
+            Initialize-Disk -Number $disk.Number -PartitionStyle GPT -ErrorAction Stop | Out-Null
+            $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter R -ErrorAction Stop
+            $part | Format-Volume -FileSystem NTFS -NewFileSystemLabel "CodexBuild" -Confirm:$false -Force -ErrorAction Stop | Out-Null
+            $target = "R:\cargo-target"
+            Write-Host "使用构建盘 R:"
+          } catch {
+            Write-Warning "创建构建盘失败，改用工作区目录：$($_.Exception.Message)"
+          }
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          "CARGO_TARGET_DIR=$target" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
+
+      - name: 恢复 Cargo 缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: codex-windows-amd64-${{ hashFiles('codex-rs/Cargo.lock', 'codex-rs/rust-toolchain.toml') }}
+          restore-keys: |
+            codex-windows-amd64-
+
+      - name: 运行 Windows amd64 测试
+        working-directory: codex-rs
+        shell: pwsh
+        run: cargo test --release --locked -p codex-cli --lib --bins
