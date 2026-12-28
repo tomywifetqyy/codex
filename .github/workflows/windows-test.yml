@@ -1,14 +1,13 @@
 name: Windows Test
 
 on:
-  pull_request:
-    types: [opened, synchronize, reopened]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-test-${{ github.event.pull_request.number }}
+  group: windows-test
   cancel-in-progress: true
 
 env:
@@ -54,6 +53,7 @@ jobs:
         uses: dtolnay/rust-toolchain@d124f86f28ff42855784ff3319f48ac182c248f8 # 1.99.1
 
       - name: 恢复 Cargo 缓存
+        id: cache
         uses: actions/cache@v4
         with:
           path: |
@@ -68,4 +68,16 @@ jobs:
       - name: 运行 Windows amd64 测试
         working-directory: codex-rs
         shell: pwsh
-        run: cargo test --release --locked -p codex-cli --lib --bins
+        run: cargo test --release --locked -p codex-cli -p codex-api --lib --bins
+
+      - name: 保存 Cargo 缓存（测试失败也保存）
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: codex-windows-amd64-${{ hashFiles('codex-rs/Cargo.lock', 'codex-rs/rust-toolchain.toml') }}

@@ -5,9 +5,89 @@
 
 use super::session_model_selection::PickerScope;
 use super::*;
+use crate::bottom_pane::SelectionTab;
 use crate::model_catalog::LUNA_RESERVE_MODEL;
 use crate::update_versions::ServerVersionNoticeKind;
 use crate::update_versions::server_version_notice_kind;
+use std::path::Path;
+
+const MODEL_RECENTS_LIMIT: usize = 10;
+const MODEL_TAB_RECENTS_ID: &str = "recents";
+
+fn model_group_prefix(model: &str) -> Option<&str> {
+    model
+        .split_once('/')
+        .map(|(prefix, _)| prefix)
+        .filter(|prefix| !prefix.is_empty())
+}
+
+fn short_model_display_name(display_name: &str) -> Option<String> {
+    let (_, rest) = display_name.split_once(" · ")?;
+    let trimmed = rest
+        .trim()
+        .trim_start_matches('【')
+        .trim_end_matches('】')
+        .trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn model_group_label(prefix: &str) -> String {
+    match prefix {
+        "auto" => "自动",
+        "group" => "路由组",
+        "dumate" => "百度搭子 DuMate",
+        "minimax-code-global" => "MiniMax 国际",
+        "minimax-code" => "MiniMax Code",
+        "opencode-zen-free" => "OpenCode 免费",
+        "trae-cn" => "Trae 国内",
+        "workbuddy" => "WorkBuddy",
+        "autoclaw-cn" => "AutoClaw",
+        "gemini-web" => "Gemini",
+        "quwork" => "QuWork",
+        "raccoon" => "Raccoon",
+        "loomy" => "Loomy",
+        "agy-cli" => "Agy",
+        "kiro" => "Kiro",
+        "cursor" => "Cursor",
+        "grok" => "Grok",
+        other => other,
+    }
+    .to_string()
+}
+
+fn read_recent_model_ids(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    value
+        .get("models")
+        .and_then(|models| models.as_array())
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| model.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn record_recent_model_id(path: &Path, model: &str) {
+    if model.is_empty() {
+        return;
+    }
+    let mut recents = read_recent_model_ids(path);
+    recents.retain(|existing| existing != model);
+    recents.insert(0, model.to_string());
+    recents.truncate(MODEL_RECENTS_LIMIT);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = serde_json::json!({ "models": recents });
+    let _ = std::fs::write(path, body.to_string());
+}
 
 const ULTRA_REASONING_CONCURRENCY_WARNING_THRESHOLD: usize = 8;
 pub(super) const MODEL_OPTIONS_VIEW_ID: &str = "model-options";
@@ -304,41 +384,18 @@ impl ChatWidget {
             return;
         }
 
-        let mut items: Vec<SelectionItem> = Vec::new();
-        let model_ids = presets.iter().map(|preset| preset.model.clone()).collect();
-        let (current_model, _) = self.selected_model_and_effort();
-        for preset in presets.into_iter() {
-            let description =
-                (!preset.description.is_empty()).then_some(preset.description.to_string());
-            let is_current = preset.model == current_model;
-            let direct_effort = match preset.supported_reasoning_efforts.as_slice() {
-                [] => Some(preset.default_reasoning_effort.clone()),
-                [option] => Some(option.effort.clone()),
-                _ => None,
-            }
-            .filter(|effort| !Self::is_advanced_reasoning_effort(effort));
-            let single_supported_effort = direct_effort.is_some();
-            let preset_for_action = preset.clone();
-            let scoped = self.scope_model_picker_event();
-            let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
-                let preset_for_event = preset_for_action.clone();
-                tx.send(scoped(AppEvent::OpenReasoningPopup {
-                    model: preset_for_event,
-                }));
-            })];
-            items.push(SelectionItem {
-                name: preset.display_name.clone(),
-                description,
-                is_current,
-                secondary_action: direct_effort.and_then(|effort| {
-                    self.session_model_shortcut(preset.model.clone(), Some(effort))
-                }),
-                actions,
-                dismiss_on_select: single_supported_effort,
-                dismiss_parent_on_child_accept: !single_supported_effort,
-                ..Default::default()
-            });
+        if presets.iter().any(|preset| preset.model.contains('/')) {
+            self.open_grouped_models_popup_with_view_id(presets, view_id);
+            return;
         }
+
+        let (current_model, _) = self.selected_model_and_effort();
+        let items: Vec<SelectionItem> = presets
+            .iter()
+            .cloned()
+            .map(|preset| self.model_picker_item(preset, &current_model))
+            .collect();
+        let model_ids = presets.iter().map(|preset| preset.model.clone()).collect();
 
         let header = self.model_menu_header("选择模型与推理强度", "");
         self.show_model_selection_view(
@@ -350,6 +407,198 @@ impl ChatWidget {
                 ..SelectionViewParams::picker()
             },
         );
+    }
+
+    fn model_picker_item(&self, preset: ModelPreset, current_model: &str) -> SelectionItem {
+        let description = (!preset.description.is_empty()).then_some(preset.description.clone());
+        let is_current = preset.model == current_model;
+        let direct_effort = match preset.supported_reasoning_efforts.as_slice() {
+            [] => Some(preset.default_reasoning_effort.clone()),
+            [option] => Some(option.effort.clone()),
+            _ => None,
+        }
+        .filter(|effort| !Self::is_advanced_reasoning_effort(effort));
+        let single_supported_effort = direct_effort.is_some();
+        let preset_for_action = preset.clone();
+        let scoped = self.scope_model_picker_event();
+        let actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
+            tx.send(scoped(AppEvent::OpenReasoningPopup {
+                model: preset_for_action.clone(),
+            }));
+        })];
+        let display_name = if preset.model.contains('/') {
+            short_model_display_name(&preset.display_name)
+                .unwrap_or_else(|| preset.display_name.clone())
+        } else {
+            preset.display_name.clone()
+        };
+        SelectionItem {
+            name: display_name,
+            description,
+            is_current,
+            secondary_action: direct_effort.and_then(|effort| {
+                self.session_model_shortcut(preset.model.clone(), Some(effort))
+            }),
+            actions,
+            dismiss_on_select: single_supported_effort,
+            dismiss_parent_on_child_accept: !single_supported_effort,
+            ..Default::default()
+        }
+    }
+
+    /// dsh-tui 风格的分组模型选择器：顶部按来源分页（最近使用固定在前），
+    /// 每页列出该来源的模型。
+    fn open_grouped_models_popup_with_view_id(
+        &mut self,
+        presets: Vec<ModelPreset>,
+        view_id: &'static str,
+    ) {
+        let (current_model, _) = self.selected_model_and_effort();
+        let recents_path = self
+            .local_settings
+            .codex_home
+            .join("model-recents.json")
+            .to_path_buf();
+        let recent_ids: Vec<String> = read_recent_model_ids(&recents_path)
+            .into_iter()
+            .filter(|id| presets.iter().any(|preset| &preset.model == id))
+            .collect();
+
+        let mut grouped: Vec<(String, Vec<ModelPreset>)> = Vec::new();
+        for preset in presets {
+            let prefix = model_group_prefix(&preset.model)
+                .unwrap_or("其他")
+                .to_string();
+            if let Some((_, group)) = grouped
+                .iter_mut()
+                .find(|(name, _)| name.as_str() == prefix.as_str())
+            {
+                group.push(preset);
+            } else {
+                grouped.push((prefix, vec![preset]));
+            }
+        }
+        grouped.sort_by_key(|(prefix, _)| match prefix.as_str() {
+            "auto" => 0,
+            "group" => 1,
+            _ => 2,
+        });
+
+        let mut tabs: Vec<SelectionTab> = Vec::new();
+        let mut tab_models: Vec<(String, Vec<String>)> = Vec::new();
+
+        if !recent_ids.is_empty() {
+            let mut recent_presets = Vec::new();
+            for id in &recent_ids {
+                if let Some(preset) = grouped
+                    .iter()
+                    .flat_map(|(_, models)| models.iter())
+                    .find(|preset| &preset.model == id)
+                {
+                    recent_presets.push(preset.clone());
+                }
+            }
+            if !recent_presets.is_empty() {
+                let models = recent_presets
+                    .iter()
+                    .map(|preset| preset.model.clone())
+                    .collect::<Vec<_>>();
+                let items = recent_presets
+                    .into_iter()
+                    .map(|preset| self.model_picker_item(preset, &current_model))
+                    .collect::<Vec<_>>();
+                tabs.push(SelectionTab {
+                    id: MODEL_TAB_RECENTS_ID.to_string(),
+                    label: "最近使用".to_string(),
+                    header: Box::new(()),
+                    items,
+                });
+                tab_models.push((MODEL_TAB_RECENTS_ID.to_string(), models));
+            }
+        }
+
+        for (prefix, group_presets) in grouped {
+            let tab_id = format!("group:{prefix}");
+            let models = group_presets
+                .iter()
+                .map(|preset| preset.model.clone())
+                .collect::<Vec<_>>();
+            let items = group_presets
+                .into_iter()
+                .map(|preset| self.model_picker_item(preset, &current_model))
+                .collect::<Vec<_>>();
+            let label = format!("{} ({})", model_group_label(&prefix), items.len());
+            tabs.push(SelectionTab {
+                id: tab_id.clone(),
+                label,
+                header: Box::new(()),
+                items,
+            });
+            tab_models.push((tab_id, models));
+        }
+
+        let existing_tab = self
+            .bottom_pane
+            .active_tab_id_for_active_view(view_id)
+            .and_then(|tab_id| {
+                tab_models
+                    .iter()
+                    .find(|(id, _)| id.as_str() == tab_id)
+                    .map(|_| tab_id.to_string())
+            });
+        let existing_selected = self.bottom_pane.selected_index_for_present_view(view_id);
+        let (initial_tab_id, initial_selected_idx) = if let Some(tab_id) = existing_tab {
+            let index = tab_models
+                .iter()
+                .find(|(id, _)| id.as_str() == tab_id.as_str())
+                .and_then(|(_, models)| {
+                    existing_selected
+                        .filter(|idx| *idx < models.len())
+                        .or_else(|| (!models.is_empty()).then_some(0))
+                })
+                .unwrap_or(0);
+            (tab_id, index)
+        } else {
+            let has_recents = tabs
+                .first()
+                .is_some_and(|tab| tab.id == MODEL_TAB_RECENTS_ID);
+            let landing = if has_recents {
+                Some(MODEL_TAB_RECENTS_ID.to_string())
+            } else {
+                tab_models
+                    .iter()
+                    .find(|(_, models)| models.iter().any(|model| model == &current_model))
+                    .map(|(id, _)| id.clone())
+            };
+            let tab_id = landing.unwrap_or_else(|| tabs[0].id.clone());
+            let index = tab_models
+                .iter()
+                .find(|(id, _)| id.as_str() == tab_id.as_str())
+                .and_then(|(_, models)| models.iter().position(|model| model == &current_model))
+                .unwrap_or(0);
+            (tab_id, index)
+        };
+
+        let header = self.model_menu_header("模型", "按 ←/→ 切换分组，↑/↓ 选择模型，Enter 确认。");
+        let params = SelectionViewParams {
+            view_id: Some(view_id),
+            header,
+            tabs,
+            initial_tab_id: Some(initial_tab_id),
+            initial_selected_idx: Some(initial_selected_idx),
+            ..SelectionViewParams::picker()
+        };
+        let is_present = self.bottom_pane.selected_index_for_present_view(view_id).is_some()
+            || self
+                .bottom_pane
+                .active_tab_id_for_active_view(view_id)
+                .is_some();
+        if is_present {
+            self.bottom_pane
+                .replace_selection_view_if_present(view_id, params);
+        } else {
+            self.bottom_pane.show_selection_view(params);
+        }
     }
 
     fn model_selection_actions(
@@ -367,7 +616,13 @@ impl ChatWidget {
         let thread_id = self.thread_id();
         let sparkle_thread = self.sparkle_thread_for_picker_action(&model_for_action);
         let scoped = self.scope_model_picker_event();
+        let recents_path = self
+            .local_settings
+            .codex_home
+            .join("model-recents.json")
+            .to_path_buf();
         vec![Box::new(move |tx| {
+            record_recent_model_id(&recents_path, &model_for_action);
             if model_for_action == LUNA_RESERVE_MODEL {
                 // Reserve is temporary: update the active task without persisting a model default.
                 if let Some(thread_id) = thread_id {

@@ -10,6 +10,8 @@ use codex_protocol::openai_models::ModelsResponse;
 use http::HeaderMap;
 use http::Method;
 use http::header::ETAG;
+use serde::Deserialize;
+use serde_json::json;
 use std::sync::Arc;
 use url::Url;
 
@@ -76,16 +78,21 @@ impl<T: HttpTransport> ModelsClient<T> {
         let (body, header_etag) = self
             .list_models_raw(request_url, extra_headers, response_body_limit_bytes)
             .await?;
-        let ModelsResponse { models } =
-            serde_json::from_slice::<ModelsResponse>(&body).map_err(|e| {
-                ApiError::Stream(format!(
-                    "failed to decode models response: {:?} at line {} column {} (body: {} bytes)",
-                    e.classify(),
-                    e.line(),
-                    e.column(),
-                    body.len()
-                ))
-            })?;
+        let models = match serde_json::from_slice::<ModelsResponse>(&body) {
+            Ok(ModelsResponse { models }) => models,
+            Err(native_err) => match decode_openai_models_response(&body) {
+                Ok(models) => models,
+                Err(_) => {
+                    return Err(ApiError::Stream(format!(
+                        "failed to decode models response: {:?} at line {} column {} (body: {} bytes)",
+                        native_err.classify(),
+                        native_err.line(),
+                        native_err.column(),
+                        body.len()
+                    )));
+                }
+            },
+        };
 
         Ok((models, header_etag))
     }
@@ -121,6 +128,142 @@ impl<T: HttpTransport> ModelsClient<T> {
             .map(ToString::to_string);
 
         Ok((resp.body, header_etag))
+    }
+}
+
+/// OpenAI-compatible `/v1/models` response (for example Magpie gateway catalogs).
+#[derive(Deserialize)]
+struct OpenAiModelList {
+    data: Vec<OpenAiModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiModelEntry {
+    id: String,
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    context_window: Option<i64>,
+    #[serde(default)]
+    context_length: Option<i64>,
+    #[serde(default)]
+    max_input_tokens: Option<i64>,
+    #[serde(default)]
+    modalities: Option<OpenAiModelModalities>,
+    #[serde(default)]
+    reasoning_levels: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct OpenAiModelModalities {
+    #[serde(default)]
+    input: Vec<String>,
+}
+
+fn decode_openai_models_response(body: &[u8]) -> Result<Vec<ModelInfo>, serde_json::Error> {
+    let list: OpenAiModelList = serde_json::from_slice(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, entry)| openai_entry_to_model_info(entry, index))
+        .collect())
+}
+
+fn openai_entry_to_model_info(entry: OpenAiModelEntry, index: usize) -> Option<ModelInfo> {
+    let slug = entry.id.trim().to_string();
+    if slug.is_empty() {
+        return None;
+    }
+
+    let display_name = entry
+        .display_name
+        .filter(|name| !name.trim().is_empty())
+        .or(entry.name.filter(|name| !name.trim().is_empty()))
+        .unwrap_or_else(|| slug.clone());
+    let context_window = entry
+        .context_window
+        .or(entry.context_length)
+        .or(entry.max_input_tokens)
+        .filter(|window| *window > 0);
+
+    let mut input_modalities: Vec<&str> = Vec::new();
+    if let Some(modalities) = entry.modalities.as_ref() {
+        for modality in &modalities.input {
+            let mapped = match modality.as_str() {
+                "text" => "text",
+                "image" => "image",
+                "audio" => "audio",
+                _ => continue,
+            };
+            if !input_modalities.contains(&mapped) {
+                input_modalities.push(mapped);
+            }
+        }
+    }
+    if input_modalities.is_empty() {
+        input_modalities = vec!["text", "image"];
+    }
+
+    let mut reasoning_levels: Vec<String> = Vec::new();
+    for level in &entry.reasoning_levels {
+        let trimmed = level.trim();
+        if !trimmed.is_empty() && !reasoning_levels.iter().any(|existing| existing == trimmed) {
+            reasoning_levels.push(trimmed.to_string());
+        }
+    }
+    let default_reasoning_level = reasoning_levels
+        .iter()
+        .find(|level| level.as_str() == "medium")
+        .or_else(|| reasoning_levels.first())
+        .cloned();
+    let supported_reasoning_levels: Vec<serde_json::Value> = reasoning_levels
+        .iter()
+        .map(|level| json!({ "effort": level, "description": "" }))
+        .collect();
+
+    let mut details = vec![slug.clone()];
+    if let Some(window) = context_window {
+        details.push(format!("上下文 {}", format_context_window(window)));
+    }
+    if !reasoning_levels.is_empty() {
+        details.push(format!("推理 {}", reasoning_levels.join("/")));
+    }
+    let description = details.join(" · ");
+
+    let value = json!({
+        "slug": slug,
+        "display_name": display_name,
+        "description": description,
+        "default_reasoning_level": default_reasoning_level,
+        "supported_reasoning_levels": supported_reasoning_levels,
+        "shell_type": "unified_exec",
+        "visibility": "list",
+        "supported_in_api": true,
+        "priority": index as i32,
+        "support_verbosity": false,
+        "default_verbosity": null,
+        "apply_patch_tool_type": null,
+        "truncation_policy": { "mode": "bytes", "limit": 10_000 },
+        "context_window": context_window,
+        "max_context_window": context_window,
+        "experimental_supported_tools": [],
+        "input_modalities": input_modalities,
+    });
+    serde_json::from_value::<ModelInfo>(value).ok()
+}
+
+fn format_context_window(tokens: i64) -> String {
+    if tokens >= 1_048_576 && tokens % 1_048_576 == 0 {
+        format!("{}M", tokens / 1_048_576)
+    } else if tokens >= 1024 && tokens % 1024 == 0 {
+        format!("{}K", tokens / 1024)
+    } else if tokens >= 1024 {
+        format!("{:.0}K", tokens as f64 / 1024.0)
+    } else {
+        tokens.to_string()
     }
 }
 
@@ -430,5 +573,38 @@ mod tests {
 
         assert_eq!(models.len(), 0);
         assert_eq!(etag, Some("\"abc\"".to_string()));
+    }
+
+    #[test]
+    fn parses_openai_compatible_model_catalog() {
+        let body = json!({
+            "object": "list",
+            "data": [{
+                "id": "auto/glm-5.4",
+                "display_name": "Routing group · 【GLM-5.4】",
+                "context_window": 1_048_576,
+                "reasoning_levels": ["low", "medium", "high"],
+                "modalities": { "input": ["text", "image"], "output": ["text"] },
+                "tool_call": true
+            }]
+        });
+        let models = decode_openai_models_response(&serde_json::to_vec(&body).unwrap())
+            .expect("OpenAI-compatible model list should decode");
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].slug, "auto/glm-5.4");
+        assert_eq!(models[0].display_name, "Routing group · 【GLM-5.4】");
+        assert_eq!(
+            models[0].visibility,
+            codex_protocol::openai_models::ModelVisibility::List
+        );
+        assert!(models[0].supported_in_api);
+        assert_eq!(models[0].context_window, Some(1_048_576));
+        assert_eq!(models[0].supported_reasoning_levels.len(), 3);
+        assert_eq!(
+            models[0].default_reasoning_level,
+            Some(codex_protocol::openai_models::ReasoningEffort::Medium)
+        );
+        assert_eq!(models[0].priority, 0);
     }
 }
